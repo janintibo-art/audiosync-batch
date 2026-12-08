@@ -1,0 +1,72 @@
+# Publie les APK / EXE construits par les autres workflows dans une Release,
+# pour qu'ils aient un lien de téléchargement direct (et apparaissent sur le portfolio).
+name: Publier les téléchargements
+
+on:
+  workflow_run:
+    workflows: ["Construire AudioSync Batch Windows"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publier-telechargements
+  cancel-in-progress: false
+
+jobs:
+  publier:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Trouver les dernières compilations réussies
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            SHA="${{ github.event.workflow_run.head_sha }}"
+          else
+            SHA=$(gh api "repos/$REPO/actions/runs?status=success&per_page=50" --jq '[.workflow_runs[] | select(.name != "${{ github.workflow }}")][0].head_sha')
+          fi
+          [ -n "$SHA" ] && [ "$SHA" != "null" ] || { echo "::warning::Aucune compilation réussie pour l'instant."; exit 0; }
+          echo "SHA=$SHA" >> "$GITHUB_ENV"
+          gh api "repos/$REPO/actions/runs?head_sha=$SHA&status=success&per_page=50" \
+            --jq '.workflow_runs[] | select(.name != "${{ github.workflow }}") | .id' > runs.txt
+          cat runs.txt
+
+      - name: Récupérer les fichiers
+        if: env.SHA != ''
+        run: |
+          mkdir -p art out
+          while read -r RUN; do gh run download "$RUN" -R "$REPO" -D "art/$RUN" || true; done < runs.txt
+          shopt -s globstar nullglob
+          # Applis Android
+          for f in art/**/*.apk; do cp -n "$f" out/; done
+          # Applis Windows : un .exe seul est publié tel quel,
+          # un dossier avec des .dll est compressé en .zip pour garder tout ce qu'il faut.
+          for f in art/**/*.exe; do
+            d=$(dirname "$f")
+            if ls "$d"/*.dll >/dev/null 2>&1; then
+              z="out/$(basename "${f%.exe}")-windows.zip"
+              [ -f "$z" ] || (cd "$d" && zip -qr "$GITHUB_WORKSPACE/$z" .)
+            else
+              cp -n "$f" out/
+            fi
+          done
+          for f in art/**/*.msi art/**/*-windows*.zip art/**/*Windows*.zip; do cp -n "$f" out/; done
+          ls -la out
+          if [ -z "$(ls out)" ]; then echo "::warning::Aucun .apk ni .exe trouvé dans les compilations."; echo "SHA=" >> "$GITHUB_ENV"; fi
+
+      - name: Publier la Release
+        if: env.SHA != ''
+        run: |
+          TAG="v$(date -u +%Y.%m.%d)-${SHA:0:7}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* -R "$REPO" --clobber
+          else
+            gh release create "$TAG" out/* -R "$REPO" --target "$SHA" --title "Version du $(date -u +%d/%m/%Y)" \
+              --notes "Téléchargements compilés automatiquement." --latest
+          fi
